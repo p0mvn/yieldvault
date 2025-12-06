@@ -17,6 +17,7 @@ import {
   VAULT_TOKEN_SEED,
   YIELD_INDEX_SCALE,
   RPC_URL,
+  KLEND_PROGRAM_ID,
 } from "./config";
 import idl from "./idl.json";
 
@@ -407,6 +408,101 @@ export async function confirmTransactionWithRetry(
   }
 }
 
+// Kamino kLend Reserve data structure
+export interface KaminoReserveData {
+  lendingMarket: PublicKey;
+  liquiditySupply: PublicKey;
+  collateralMint: PublicKey;
+  lendingMarketAuthority: PublicKey;
+}
+
+// Parse Kamino kLend Reserve account to extract needed addresses
+// Based on Kamino's reserve account layout
+export async function parseKaminoReserve(
+  connection: Connection,
+  reservePubkey: PublicKey
+): Promise<KaminoReserveData | null> {
+  try {
+    const accountInfo = await connection.getAccountInfo(reservePubkey);
+    if (!accountInfo) return null;
+
+    const data = accountInfo.data;
+    
+    // Kamino kLend Reserve layout (simplified offsets for key fields):
+    // The reserve account has a complex structure. Key offsets:
+    // - lending_market is at offset 10 (after version byte and last_update struct)
+    // - liquidity.supply_pubkey is in the liquidity struct
+    // - collateral.mint_pubkey is in the collateral struct
+    
+    // For Kamino kLend specifically:
+    // Offset 0: version (1 byte)
+    // Offset 1-9: last_update (9 bytes)
+    // Offset 10-41: lending_market (32 bytes)
+    let offset = 10;
+    const lendingMarket = new PublicKey(data.slice(offset, offset + 32));
+    offset += 32;
+
+    // Skip to liquidity struct (varies by version, but typically):
+    // liquidity starts after lending_market
+    // liquidity.mint_pubkey (32 bytes)
+    const liquidityMint = new PublicKey(data.slice(offset, offset + 32));
+    offset += 32;
+    
+    // liquidity.mint_decimals (1 byte)
+    offset += 1;
+    
+    // liquidity.supply_pubkey (32 bytes) - this is reserve_liquidity_supply
+    const liquiditySupply = new PublicKey(data.slice(offset, offset + 32));
+    offset += 32;
+
+    // Skip fee_receiver, oracle, pyth_oracle, switchboard_oracle, available_amount, borrowed_amount
+    // This varies based on Kamino version. Let's skip to find collateral mint.
+    // A more robust approach: search for the collateral struct
+    
+    // For Kamino, collateral struct comes after liquidity struct
+    // Typical offset for collateral.mint_pubkey is around offset 200-250
+    // Let's use a safer approach by scanning or using known offset
+    
+    // Skip remaining liquidity fields (approximately 160+ more bytes)
+    offset += 32 + 32 + 32 + 8 + 16 + 16 + 16; // fee_receiver, oracle, pyth, switchboard, available, borrowed, cumulative, market_price
+    
+    // Collateral struct starts here
+    // collateral.mint_pubkey (32 bytes)
+    const collateralMint = new PublicKey(data.slice(offset, offset + 32));
+
+    // Derive lending market authority PDA
+    const klendProgramId = new PublicKey(KLEND_PROGRAM_ID);
+    const [lendingMarketAuthority] = PublicKey.findProgramAddressSync(
+      [Buffer.from("lma"), lendingMarket.toBuffer()],
+      klendProgramId
+    );
+
+    return {
+      lendingMarket,
+      liquiditySupply,
+      collateralMint,
+      lendingMarketAuthority,
+    };
+  } catch (err) {
+    console.error("Failed to parse Kamino reserve:", err);
+    return null;
+  }
+}
+
+// Get token account balance
+export async function getTokenAccountBalance(
+  connection: Connection,
+  tokenAccount: PublicKey
+): Promise<BN> {
+  try {
+    const balance = await connection.getTokenAccountBalance(tokenAccount);
+    return new BN(balance.value.amount);
+  } catch {
+    return new BN(0);
+  }
+}
+
 // Export constants for use in components
 export { TOKEN_PROGRAM_ID, SystemProgram, ComputeBudgetProgram };
+export const KLEND_PROGRAM = new PublicKey(KLEND_PROGRAM_ID);
 

@@ -1,15 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { useWallet, useConnection, useAnchorWallet } from "@solana/wallet-adapter-react";
 import { PublicKey } from "@solana/web3.js";
-import { AnchorProvider, Program } from "@coral-xyz/anchor";
-import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress } from "@solana/spl-token";
+import { AnchorProvider, Program, BN } from "@coral-xyz/anchor";
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddress, createAssociatedTokenAccountInstruction, getAccount } from "@solana/spl-token";
 import {
   VaultAccount,
   getVaultPda,
   getVaultTokenAccountPda,
   formatTokenAmount,
+  parseTokenAmount,
+  parseKaminoReserve,
+  getTokenAccountBalance,
+  KLEND_PROGRAM,
 } from "@/lib/program";
 import idl from "@/lib/idl.json";
 
@@ -23,11 +27,36 @@ export default function AdminPanel({ vault, onSuccess }: Props) {
   const anchorWallet = useAnchorWallet();
   const { connection } = useConnection();
   const [newCommission, setNewCommission] = useState("");
+  const [kaminoReserveAddress, setKaminoReserveAddress] = useState("");
+  const [deployAmount, setDeployAmount] = useState("");
+  const [withdrawAmount, setWithdrawAmount] = useState("");
+  const [idleBalance, setIdleBalance] = useState<BN>(new BN(0));
+  const [collateralBalance, setCollateralBalance] = useState<BN>(new BN(0));
   const [loading, setLoading] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
   const isAdmin = publicKey?.equals(vault.account.admin);
+  const hasKaminoReserve = vault.account.kaminoReserve !== null;
+
+  // Fetch idle balance and collateral balance
+  const fetchBalances = useCallback(async () => {
+    try {
+      const idle = await getTokenAccountBalance(connection, vault.account.vaultTokenAccount);
+      setIdleBalance(idle);
+
+      if (vault.account.kaminoCollateralAccount) {
+        const collateral = await getTokenAccountBalance(connection, vault.account.kaminoCollateralAccount);
+        setCollateralBalance(collateral);
+      }
+    } catch (err) {
+      console.error("Failed to fetch balances:", err);
+    }
+  }, [connection, vault.account.vaultTokenAccount, vault.account.kaminoCollateralAccount]);
+
+  useEffect(() => {
+    fetchBalances();
+  }, [fetchBalances]);
 
   // Create Anchor program instance
   function getProgram(): any {
@@ -117,6 +146,192 @@ export default function AdminPanel({ vault, onSuccess }: Props) {
       console.error("Claim commission failed:", err);
       const errorMsg = err.logs ? err.logs.join("\n") : err.message;
       setError(errorMsg || "Failed to claim commission");
+    } finally {
+      setLoading(null);
+    }
+  }
+
+  async function handleUpdateKaminoReserve() {
+    if (!publicKey || !anchorWallet) return;
+
+    try {
+      setLoading("kaminoReserve");
+      setError(null);
+      setSuccess(null);
+
+      const program = getProgram();
+      if (!program) throw new Error("Program not initialized");
+
+      const [vaultPda] = getVaultPda(vault.account.tokenMint);
+      
+      // Parse the reserve address, or null to clear
+      let newReserve: PublicKey | null = null;
+      if (kaminoReserveAddress.trim()) {
+        try {
+          newReserve = new PublicKey(kaminoReserveAddress.trim());
+        } catch {
+          throw new Error("Invalid Kamino reserve address");
+        }
+      }
+
+      const tx = await program.methods
+        .updateKaminoReserve(newReserve)
+        .accounts({
+          admin: publicKey,
+          vault: vaultPda,
+        })
+        .rpc();
+
+      console.log("Update Kamino reserve tx:", tx);
+
+      setKaminoReserveAddress("");
+      setSuccess(newReserve 
+        ? "Kamino reserve configured successfully!" 
+        : "Kamino reserve cleared successfully!"
+      );
+      onSuccess();
+    } catch (err: any) {
+      console.error("Update Kamino reserve failed:", err);
+      const errorMsg = err.logs ? err.logs.join("\n") : err.message;
+      setError(errorMsg || "Failed to update Kamino reserve");
+    } finally {
+      setLoading(null);
+    }
+  }
+
+  async function handleDeployToKamino() {
+    if (!publicKey || !anchorWallet || !vault.account.kaminoReserve || !deployAmount) return;
+
+    try {
+      setLoading("deploy");
+      setError(null);
+      setSuccess(null);
+
+      const program = getProgram();
+      if (!program) throw new Error("Program not initialized");
+
+      // Parse the Kamino reserve to get required accounts
+      const reserveData = await parseKaminoReserve(connection, vault.account.kaminoReserve);
+      if (!reserveData) {
+        throw new Error("Failed to parse Kamino reserve data");
+      }
+
+      const [vaultPda] = getVaultPda(vault.account.tokenMint);
+      const [vaultTokenAccount] = getVaultTokenAccountPda(vaultPda);
+      
+      // Get or create collateral token account for the vault
+      const collateralAta = await getAssociatedTokenAddress(
+        reserveData.collateralMint,
+        vaultPda,
+        true // allowOwnerOffCurve for PDA
+      );
+
+      const amount = parseTokenAmount(deployAmount);
+
+      // Check if collateral account exists, if not create it
+      let preInstructions: any[] = [];
+      try {
+        await getAccount(connection, collateralAta);
+      } catch {
+        // Account doesn't exist, create it
+        preInstructions.push(
+          createAssociatedTokenAccountInstruction(
+            publicKey,
+            collateralAta,
+            vaultPda,
+            reserveData.collateralMint
+          )
+        );
+      }
+
+      // Build and send transaction
+      const txBuilder = program.methods
+        .deployToKamino(amount)
+        .accounts({
+          admin: publicKey,
+          vault: vaultPda,
+          vaultTokenAccount: vaultTokenAccount,
+          kaminoCollateralAccount: collateralAta,
+          kaminoReserve: vault.account.kaminoReserve,
+          reserveLiquiditySupply: reserveData.liquiditySupply,
+          reserveCollateralMint: reserveData.collateralMint,
+          lendingMarket: reserveData.lendingMarket,
+          lendingMarketAuthority: reserveData.lendingMarketAuthority,
+          klendProgram: KLEND_PROGRAM,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        });
+
+      if (preInstructions.length > 0) {
+        txBuilder.preInstructions(preInstructions);
+      }
+
+      const tx = await txBuilder.rpc();
+
+      console.log("Deploy to Kamino tx:", tx);
+
+      setDeployAmount("");
+      setSuccess(`Successfully deployed ${deployAmount} tokens to Kamino!`);
+      fetchBalances();
+      onSuccess();
+    } catch (err: any) {
+      console.error("Deploy to Kamino failed:", err);
+      const errorMsg = err.logs ? err.logs.join("\n") : err.message;
+      setError(errorMsg || "Failed to deploy to Kamino");
+    } finally {
+      setLoading(null);
+    }
+  }
+
+  async function handleWithdrawFromKamino() {
+    if (!publicKey || !anchorWallet || !vault.account.kaminoReserve || !vault.account.kaminoCollateralAccount || !withdrawAmount) return;
+
+    try {
+      setLoading("withdraw");
+      setError(null);
+      setSuccess(null);
+
+      const program = getProgram();
+      if (!program) throw new Error("Program not initialized");
+
+      // Parse the Kamino reserve to get required accounts
+      const reserveData = await parseKaminoReserve(connection, vault.account.kaminoReserve);
+      if (!reserveData) {
+        throw new Error("Failed to parse Kamino reserve data");
+      }
+
+      const [vaultPda] = getVaultPda(vault.account.tokenMint);
+      const [vaultTokenAccount] = getVaultTokenAccountPda(vaultPda);
+
+      // For withdrawal, we specify collateral amount (cTokens to redeem)
+      const collateralAmount = parseTokenAmount(withdrawAmount);
+
+      const tx = await program.methods
+        .withdrawFromKamino(collateralAmount)
+        .accounts({
+          admin: publicKey,
+          vault: vaultPda,
+          vaultTokenAccount: vaultTokenAccount,
+          kaminoCollateralAccount: vault.account.kaminoCollateralAccount,
+          kaminoReserve: vault.account.kaminoReserve,
+          reserveCollateralMint: reserveData.collateralMint,
+          reserveLiquiditySupply: reserveData.liquiditySupply,
+          lendingMarket: reserveData.lendingMarket,
+          lendingMarketAuthority: reserveData.lendingMarketAuthority,
+          klendProgram: KLEND_PROGRAM,
+          tokenProgram: TOKEN_PROGRAM_ID,
+        })
+        .rpc();
+
+      console.log("Withdraw from Kamino tx:", tx);
+
+      setWithdrawAmount("");
+      setSuccess(`Successfully withdrew from Kamino!`);
+      fetchBalances();
+      onSuccess();
+    } catch (err: any) {
+      console.error("Withdraw from Kamino failed:", err);
+      const errorMsg = err.logs ? err.logs.join("\n") : err.message;
+      setError(errorMsg || "Failed to withdraw from Kamino");
     } finally {
       setLoading(null);
     }
@@ -276,6 +491,163 @@ export default function AdminPanel({ vault, onSuccess }: Props) {
           {loading === "claim" ? "Claiming..." : "Claim Commission"}
         </button>
       </div>
+
+      {/* Configure Kamino Reserve */}
+      <div className="bg-vault-card border border-vault-border rounded-xl p-6">
+        <h3 className="font-semibold mb-4">Configure Kamino Reserve</h3>
+        <div className="space-y-4">
+          {vault.account.kaminoReserve && (
+            <div className="bg-vault-bg rounded-lg p-3">
+              <p className="text-vault-muted text-xs">Current Reserve</p>
+              <p className="font-mono text-sm break-all text-vault-accent">
+                {vault.account.kaminoReserve.toBase58()}
+              </p>
+            </div>
+          )}
+          <div>
+            <label className="block text-vault-muted text-sm mb-2">
+              Kamino Reserve Address
+            </label>
+            <input
+              type="text"
+              value={kaminoReserveAddress}
+              onChange={(e) => setKaminoReserveAddress(e.target.value)}
+              placeholder="Enter Kamino kLend reserve pubkey..."
+              className="w-full bg-vault-bg border border-vault-border rounded-lg px-4 py-3 text-vault-text placeholder-vault-muted focus:outline-none focus:border-vault-accent font-mono text-sm"
+              disabled={loading === "kaminoReserve"}
+            />
+            <p className="text-vault-muted text-xs mt-2">
+              Enter the Kamino kLend reserve address for this token (e.g., USDC reserve). Leave empty to clear.
+            </p>
+          </div>
+          <button
+            onClick={handleUpdateKaminoReserve}
+            disabled={!kaminoReserveAddress || loading === "kaminoReserve" || !vault.account.deployedToKamino.isZero()}
+            className="w-full bg-vault-accent hover:bg-vault-accentHover disabled:bg-vault-border disabled:cursor-not-allowed text-vault-bg font-semibold py-3 rounded-lg transition-colors"
+          >
+            {loading === "kaminoReserve" ? "Updating..." : "Set Kamino Reserve"}
+          </button>
+          {!vault.account.deployedToKamino.isZero() && (
+            <p className="text-yellow-500 text-xs">
+              ⚠️ Withdraw all deployed funds before changing the reserve
+            </p>
+          )}
+        </div>
+      </div>
+
+      {/* Deploy to Kamino */}
+      <div className="bg-vault-card border border-vault-border rounded-xl p-6">
+        <div className="flex items-center gap-3 mb-4">
+          <h3 className="font-semibold">Deploy Capital to Kamino</h3>
+          <span className={`px-2 py-0.5 rounded text-xs font-medium ${
+            hasKaminoReserve 
+              ? "bg-vault-accent/20 text-vault-accent" 
+              : "bg-yellow-500/20 text-yellow-500"
+          }`}>
+            {hasKaminoReserve ? "Active" : "Not Configured"}
+          </span>
+        </div>
+        
+        {hasKaminoReserve ? (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-4 mb-4">
+              <div className="bg-vault-bg rounded-lg p-3">
+                <p className="text-vault-muted text-xs">Idle Balance</p>
+                <p className="text-lg font-bold">{formatTokenAmount(idleBalance)}</p>
+              </div>
+              <div className="bg-vault-bg rounded-lg p-3">
+                <p className="text-vault-muted text-xs">Deployed</p>
+                <p className="text-lg font-bold text-vault-accent">
+                  {formatTokenAmount(vault.account.deployedToKamino)}
+                </p>
+              </div>
+            </div>
+            
+            <div>
+              <label className="block text-vault-muted text-sm mb-2">
+                Amount to Deploy
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={deployAmount}
+                  onChange={(e) => setDeployAmount(e.target.value)}
+                  placeholder="0.00"
+                  className="flex-1 bg-vault-bg border border-vault-border rounded-lg px-4 py-3 text-vault-text placeholder-vault-muted focus:outline-none focus:border-vault-accent"
+                  disabled={loading === "deploy"}
+                />
+                <button
+                  onClick={() => setDeployAmount(formatTokenAmount(idleBalance).replace(/\.?0+$/, ""))}
+                  className="px-3 py-2 bg-vault-border hover:bg-vault-muted/20 rounded-lg text-sm text-vault-muted"
+                >
+                  Max
+                </button>
+              </div>
+            </div>
+            
+            <button
+              onClick={handleDeployToKamino}
+              disabled={!deployAmount || loading === "deploy" || idleBalance.isZero()}
+              className="w-full bg-vault-accent hover:bg-vault-accentHover disabled:bg-vault-border disabled:cursor-not-allowed text-vault-bg font-semibold py-3 rounded-lg transition-colors"
+            >
+              {loading === "deploy" ? "Deploying..." : "Deploy to Kamino"}
+            </button>
+          </div>
+        ) : (
+          <div className="bg-vault-bg rounded-lg p-4">
+            <p className="text-vault-muted text-sm">
+              Kamino reserve not configured for this vault. Set up the Kamino reserve address first to enable lending.
+            </p>
+          </div>
+        )}
+      </div>
+
+      {/* Withdraw from Kamino */}
+      {hasKaminoReserve && vault.account.kaminoCollateralAccount && (
+        <div className="bg-vault-card border border-vault-border rounded-xl p-6">
+          <h3 className="font-semibold mb-4">Withdraw from Kamino</h3>
+          
+          <div className="space-y-4">
+            <div className="bg-vault-bg rounded-lg p-3 mb-4">
+              <p className="text-vault-muted text-xs">Collateral Balance (cTokens)</p>
+              <p className="text-lg font-bold">{formatTokenAmount(collateralBalance)}</p>
+            </div>
+            
+            <div>
+              <label className="block text-vault-muted text-sm mb-2">
+                Collateral Amount to Withdraw
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={withdrawAmount}
+                  onChange={(e) => setWithdrawAmount(e.target.value)}
+                  placeholder="0.00"
+                  className="flex-1 bg-vault-bg border border-vault-border rounded-lg px-4 py-3 text-vault-text placeholder-vault-muted focus:outline-none focus:border-vault-accent"
+                  disabled={loading === "withdraw"}
+                />
+                <button
+                  onClick={() => setWithdrawAmount(formatTokenAmount(collateralBalance).replace(/\.?0+$/, ""))}
+                  className="px-3 py-2 bg-vault-border hover:bg-vault-muted/20 rounded-lg text-sm text-vault-muted"
+                >
+                  Max
+                </button>
+              </div>
+              <p className="text-vault-muted text-xs mt-2">
+                Enter the amount of cTokens to redeem. You&apos;ll receive the underlying tokens plus any accrued yield.
+              </p>
+            </div>
+            
+            <button
+              onClick={handleWithdrawFromKamino}
+              disabled={!withdrawAmount || loading === "withdraw" || collateralBalance.isZero()}
+              className="w-full bg-vault-border hover:bg-vault-muted/20 disabled:bg-vault-border disabled:cursor-not-allowed text-vault-text font-semibold py-3 rounded-lg transition-colors border border-vault-border"
+            >
+              {loading === "withdraw" ? "Withdrawing..." : "Withdraw from Kamino"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Status Messages */}
       {error && (
